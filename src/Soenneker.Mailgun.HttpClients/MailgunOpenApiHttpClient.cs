@@ -17,9 +17,14 @@ public sealed class MailgunOpenApiHttpClient : IMailgunOpenApiHttpClient
 {
     private readonly IHttpClientCache _httpClientCache;
     private readonly IConfiguration _config;
-    private readonly string _clientId = $"{nameof(MailgunOpenApiHttpClient)}:{Guid.NewGuid():N}";
+    private const string _cacheKeyPrefix = nameof(MailgunOpenApiHttpClient) + ":";
+    private readonly string _clientId = string.Create(_cacheKeyPrefix.Length + 32, Guid.NewGuid(), static (buffer, id) =>
+    {
+        _cacheKeyPrefix.AsSpan().CopyTo(buffer);
+        id.TryFormat(buffer[_cacheKeyPrefix.Length..], out _, "N");
+    });
 
-    private const string _prodBaseUrl = "https://api.mailgun.net/";
+    private static readonly Uri _prodBaseAddress = new("https://api.mailgun.net/");
 
     public MailgunOpenApiHttpClient(IHttpClientCache httpClientCache, IConfiguration config)
     {
@@ -29,24 +34,47 @@ public sealed class MailgunOpenApiHttpClient : IMailgunOpenApiHttpClient
 
     public ValueTask<HttpClient> Get(CancellationToken cancellationToken = default)
     {
-        return _httpClientCache.Get(_clientId, (config: _config, baseUrl: _config["Mailgun:ClientBaseUrl"] ?? _prodBaseUrl), static state =>
+        return _httpClientCache.Get(_clientId, _config, static config =>
         {
-            var apiKey = state.config.GetStringStrict("Mailgun:ApiKey");
-            string authHeaderName = state.config["Mailgun:AuthHeaderName"] ?? "Authorization";
-            string? authHeaderValueTemplate = state.config["Mailgun:AuthHeaderValueTemplate"];
+            string? baseUrl = config["Mailgun:ClientBaseUrl"];
+            var apiKey = config.GetStringStrict("Mailgun:ApiKey");
+            string authHeaderName = config["Mailgun:AuthHeaderName"] ?? "Authorization";
+            string? authHeaderValueTemplate = config["Mailgun:AuthHeaderValueTemplate"];
             string authHeaderValue = authHeaderValueTemplate is null
-                ? $"Basic {Convert.ToBase64String(Encoding.UTF8.GetBytes($"api:{apiKey}"))}"
+                ? CreateBasicHeader(apiKey)
                 : authHeaderValueTemplate.Replace("{token}", apiKey, StringComparison.Ordinal);
 
             return new HttpClientOptions
             {
-                BaseAddress = new Uri(state.baseUrl),
+                BaseAddress = baseUrl is null ? _prodBaseAddress : new Uri(baseUrl),
                 DefaultRequestHeaders = new Dictionary<string, string>
                 {
                     {authHeaderName, authHeaderValue},
                 }
             };
         }, cancellationToken);
+    }
+
+    private static string CreateBasicHeader(string apiKey)
+    {
+        const string prefix = "Basic ";
+        int byteCount = checked(Encoding.UTF8.GetByteCount(apiKey) + 4);
+        int length = checked(prefix.Length + (byteCount + 2) / 3 * 4);
+        return string.Create(length, (apiKey, byteCount), static (destination, state) =>
+        {
+            prefix.AsSpan().CopyTo(destination);
+            Span<byte> bytes = state.byteCount <= 256 ? stackalloc byte[state.byteCount] : new byte[state.byteCount];
+            try
+            {
+                "api:"u8.CopyTo(bytes);
+                Encoding.UTF8.GetBytes(state.apiKey, bytes[4..]);
+                Convert.TryToBase64Chars(bytes, destination[prefix.Length..], out _);
+            }
+            finally
+            {
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes);
+            }
+        });
     }
 
     public void Dispose()
