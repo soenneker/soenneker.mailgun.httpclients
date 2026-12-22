@@ -17,7 +17,7 @@ public sealed class MailgunOpenApiHttpClient : IMailgunOpenApiHttpClient
 {
     private readonly IHttpClientCache _httpClientCache;
     private readonly IConfiguration _config;
-    private string? _clientId;
+    private readonly string _clientId = CreateCacheKey();
 
     private static readonly Uri _prodBaseAddress = new("https://api.mailgun.net/");
 
@@ -29,7 +29,7 @@ public sealed class MailgunOpenApiHttpClient : IMailgunOpenApiHttpClient
 
     public ValueTask<HttpClient> Get(CancellationToken cancellationToken = default)
     {
-        return _httpClientCache.Get(Volatile.Read(ref _clientId) ?? InitializeCacheKey(), _config, static config =>
+        return _httpClientCache.Get(_clientId, _config, static config =>
         {
             string? baseUrl = config["Mailgun:ClientBaseUrl"];
             var apiKey = config.GetStringStrict("Mailgun:ApiKey");
@@ -72,22 +72,20 @@ public sealed class MailgunOpenApiHttpClient : IMailgunOpenApiHttpClient
         });
     }
 
-    private string InitializeCacheKey()
+    private static string CreateCacheKey()
     {
         Span<byte> bytes = stackalloc byte[16];
         Guid.NewGuid().TryWriteBytes(bytes);
-        string key = System.Buffers.Text.Base64Url.EncodeToString(bytes);
-        return Interlocked.CompareExchange(ref _clientId, key, null) ?? key;
+        return System.Buffers.Text.Base64Url.EncodeToString(bytes);
     }
 
     public void Dispose()
     {
-        if (Volatile.Read(ref _clientId) is { } key)
-            _httpClientCache.RemoveSync(key);
+        _httpClientCache.RemoveSync(_clientId);
     }
 
     public ValueTask DisposeAsync()
     {
-        return Volatile.Read(ref _clientId) is { } key ? _httpClientCache.Remove(key) : default;
+        return _httpClientCache.Remove(_clientId);
     }
 }
